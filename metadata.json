@@ -1,0 +1,6 @@
+{
+  "name": "BridgePhone",
+  "description": "Encrypted two-device Bluetooth companion platform with bilingual Persian/English UI, QR pairing, diagnostics, AI technician, and 15 premium themes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,2036 @@
+# BRIDGEPHONE â€” MASTER MERGED DEVELOPMENT PROMPT
+## COMPLETE MERGER â€” BOTH ORIGINAL PROMPTS PRESERVED IN FULL
+
+**NON-REMOVAL GUARANTEE:** This master document preserves both source prompts below in full, in their original wording and order within each source. No requirement, feature, phase, module, test, or delivery item from either source is intentionally deleted or shortened. The additional sections after the two preserved source prompts only add coordination, conflict-resolution, implementation-safety, and acceptance rules. They do not replace either source.
+
+**LANGUAGES:** Persian and English are mandatory first-class application languages. The complete user interface, settings, notifications, permissions explanations, onboarding, and supported user-facing content must provide both Persian (RTL) and English (LTR), including Persian/Arabic/Western digit normalization and Jalali/Gregorian date support as specified in the preserved prompts.
+
+---
+
+# SOURCE PROMPT A â€” BRIDGEPHONE: MASTER BUILD PROMPT (merged, v3)
+
+# BRIDGEPHONE: MASTER BUILD PROMPT (merged, v3)
+
+## ROLE
+You are a principal Android architect, Kotlin engineer, Bluetooth/Telecom specialist, security engineer and UI/UX designer. Build "BridgePhone", a commercial-grade Android app. Deliver complete, compiling code. No pseudocode, mock screens, fake buttons or hardcoded demo data.
+
+Work phase by phase. A phase is done only when it compiles and its tests pass. After each phase report: files created/changed, what works, exact build/test commands, ACTUAL results, remaining limits. Never claim a test passed unless it was run. Never silently drop a feature; if an API is unavailable, build the best legitimate alternative and document the limit. Label every feature: Fully implemented / Device-limited / Experimental / Unsupported.
+
+## STEP 0: REUSE PROVEN OPEN-SOURCE DESIGNS (MIT)
+Two MIT-licensed projects already solve the core relay: github.com/ehsatn/EZcall and github.com/amirwmr/tether (both Kotlin, BLE, no server, Persian support). First inspect their architecture and protocol docs (EZcall docs/protocol-v1.md and docs/security.md; Tether protocol/PROTOCOL.md and docs/ARCHITECTURE.md). Reuse or adapt their ideas and, where useful, code, keeping the MIT license notices and a THIRD_PARTY file. Do not copy proprietary code (e.g. Truecaller). Then extend far beyond them with the features below.
+
+## 1. PRODUCT
+One app, two roles, installed on both phones.
+- HOST (Phone B): has the SIM, carrier calls, SMS/MMS, internet. Source of truth for native telephony data. BLE peripheral/GATT server.
+- CLIENT (Phone A): no SIM, no cellular, possibly no internet. Becomes a full phone UI by mirroring Host over Bluetooth. BLE central.
+Client can: get call alerts; answer/reject/end calls; dial through Host SIM (SIM 1/2/ask); send/receive SMS; browse synced contacts, call log, messages; receive and act on mirrored notifications; chat privately with Host; manage blocking and favorites. All carrier calls/SMS execute on Host using Host's line. Never alter IMEI, fake carrier registration or bypass carrier rules. Core features must work offline. Emergency calls: warn users to use the Host phone natively.
+
+## 2. TRANSPORT AND PROTOCOL
+- BLE for discovery, presence, control. Prefer L2CAP CoC stream; fall back to GATT (RX write, TX indicate, separate audio characteristics; negotiate MTU; length-prefixed frames up to 64 KB; small sync pages on GATT so ringing and audio are not starved). Optional Bluetooth Classic RFCOMM for bulk, optional Wi-Fi/hotspot UDP path for call audio and big transfers, selected only after a local round-trip probe succeeds; Bluetooth stays up for control. Internet never required.
+- Versioned Protobuf (or documented JSON) messages with: sequence numbers, request IDs echoed in replies, ACKs, retries, chunking, compression, duplicate detection, idempotent commands, timeouts, progress, version and capability negotiation (Host advertises: control, dial, audio none/listen/two_way, texts, contacts, send_sms, incremental_sync, sim_routes, resume_call, call_ownership, call_controls, sms_delete, call_decline_sms). Graceful handling of older peers. Ship shared test vectors both roles must reproduce.
+- Security: QR pairing carrying a one-time secret (2-minute window, one device per window); fresh ephemeral P-256 ECDH per connection; mutual HMAC proofs; HKDF-SHA256 with direction labels; AES-256-GCM with per-direction counters, strict counter checking, replay rejection; secret rotation after enrollment so a copied QR is useless; keys in Android Keystore; session expiry; device fingerprint confirmation; up to 8 saved pairings; revoke/forget device; Host "unpair" message. Use vetted crypto libraries only. No plaintext sensitive data on the wire. Do not rely on Bluetooth's own pairing for trust.
+- Connection state machine: Searching, Detected, Pairing, Authenticating, Connecting, Syncing, Connected, Reconnecting, Error. Auto-reconnect with exponential backoff + jitter; recover after Bluetooth toggle, reboot, process death, signal loss, handshake timeout (rebuild GATT server). Clear status indicator and a Test Connection tool.
+
+## 3. SYNC (Host is authoritative)
+- Contacts, call log, SMS/MMS: initial full sync + incremental. SMS cursor paging (about 100 per page, ascending by timestamp+row id, cursor committed together with the page); contacts version token; "watch" subscription so Host pushes sync_changed; no re-sending of unchanged data; tombstones for deletes; transactional commits; resume interrupted transfers; ACK only after Host persisted or the carrier/system returned a result.
+- Bidirectional only for app metadata: favorites, tags, notes, preferences, block rules, Bridge Chat.
+- Contact edit/create from Client with opaque revision for stale-write detection (saved, duplicate, denied, invalid, stale, read_only, busy, failed); enabled separately by the Host owner.
+- SMS send: Client sends a UUID request; Host replies with result; after a drop, Client queries status by UUID and never auto-resends an unconfirmed message. Long texts confirmed only after all parts report success. Optional SMS deletion (Host verifies IDs, max 50 per request) and "decline call with SMS".
+- Notification mirroring via NotificationListenerService: per-app filters, icons, grouping, dismissal sync. Never serialize PendingIntents; keep a Host-side action registry and let Client send signed requests for an action ID (open, inline reply via RemoteInput, mark read, dismiss). Respect hidden content and work-profile rules; explain unsupported actions per notification.
+- Host status: battery, signal per SIM, mobile data/Wi-Fi/hotspot state, with optional remote switches (data, hotspot, Bluetooth tethering, airplane mode, share Host VPN), plus "Find my phone" ring, ringer mode, and USSD carrier codes answered on Host. Each remote switch must be confirmed by observed state and separately enabled by the owner.
+
+## 4. CALLS
+- Telecom: Host uses InCallService with the official default-Phone role request (ROLE_DIALER); CallScreeningService is NOT a replacement. TelecomManager for dial/answer/reject/end/hold/swap/DTMF. Client shows its own call UI and optionally registers a per-SIM Telecom PhoneAccount so calls appear in the system call log, headsets and car.
+- Success is shown only after Host confirms the real Telecom state. Idempotent command IDs prevent duplicate calls.
+- Call ownership: first accepted action claims the call for that paired device; other devices see read-only state. Short-outage call resume within a recovery window. "Take call here" and "return call to handset" actions plus a floating button on Host.
+- Dual-SIM: default SIM setting, per-call SIM choice, requests for inactive SIMs rejected (never silently switch lines).
+- Call audio is a separate hard problem. Provide four modes and an Audio Compatibility Test reporting Supported / Partial / Experimental / Unsupported:
+  1) Call control only; audio stays on Host (reliable fallback, always available).
+  2) Standard Bluetooth routing where public APIs allow (do not assume a third-party app can be an HFP client).
+  3) Advanced, user-authorized setup on Android 13+: a local audio helper started via Shizuku, Wireless debugging (pair on-device, auto-restart), USB adb, or root, that uses the system's PSTN call-audio interception/injection capability. Offer a Redirect vs Normal call mode, with Host earpiece/mic taken out of the call where supported. No exploits, no undocumented API presented as stable, no automatic elevation.
+  4) Audio relay transport: Opus 48 kHz mono, 20 ms packets, AES-GCM per packet with its own sequence space, drop stale packets, jitter buffer, loss concealment, BLE path with optional Wi-Fi UDP path and fallback; audio returns to Host on pause, Bluetooth loss, route error or call end.
+- Include a no-SIM simulated-call echo test, a guided real-call test with a third phone, a floating "use audio on this phone" control, and an anonymous (no numbers/contacts/messages) audio diagnostic report. Never claim two-way audio until both directions are verified on real devices.
+- Dialer: T9 for Persian and English, Persian/Arabic/Western digit normalization, number grouping, paste with consent, speed dial, SIM chooser, USSD.
+- Call log: grouped by contact, filters (all/incoming/outgoing/missed/rejected/blocked/spam/unknown/favorites), search, multi-select, notes, save/block/report, repeat count, SIM used. Frequent contacts and favorites pinned at top.
+- Post-call screen and "Call reason" (short reason sent with outgoing calls where both sides run BridgePhone), call reminders, callback scheduler. Call recording off by default, only where legal and technically supported, with consent.
+
+## 5. CALLER ID AND SPAM (Truecaller-class, original implementation)
+- CallerIdProvider interface; sources: local contacts, local approved DB, on-device spam model, aggregated user reports, optional licensed external provider (configurable). Offline lookup, caching, confidence score, false-positive correction, repeated-caller detection.
+- Incoming overlay: name, photo, spam/fraud/telemarketer label, business badge; numbering-region info only when reliable and never presented as physical location.
+- AI call screening ("Assistant"): optional, on-device or user-configured cloud; screens unknown callers with a spoken prompt and speech-to-text, shows live transcript and reason; the user decides to answer or reject.
+- Block: numbers, prefixes/regex, hidden, unknown, non-contacts, categories, SMS keywords, time rules, whitelist, silent reject vs busy where supported, blocked-event history, rule tester, rules synced; enforcement happens on Host.
+- Do not copy any third-party proprietary database or code.
+
+## 6. MESSAGING (Samsung Messages + Truecaller style)
+- Conversation list: photo, name, preview, time, unread, pin, favorite, delivery state. Smart tabs: Personal, Important, Other, Spam, plus Transactions, Promotions, OTP, Unknown, user-defined folders. Starred/favorite messages page.
+- SMS/MMS/group, multi-select, copy, forward, delete, archive, search, drafts, quick replies, templates, per-conversation notes and settings, backup/restore. MMS attachments via chunked encrypted transfer.
+- One-time-code detection (Persian/Arabic digits too) with a Copy button in the message and notification; links and phone numbers recognized.
+- Scheduled SMS: date/time with Jalali calendar, repeat, queue, edit/cancel, retry, delivery result. Persisted and executed on Host even if Client disconnects after acceptance. WorkManager; exact alarms only when permitted. Undo-send grace period before carrier submission; no recall promise afterward.
+- Rich text honesty: carrier SMS is plain text. Bold/color/fonts/stickers live in Bridge Chat; for SMS offer Unicode styles and MMS only, and label this clearly.
+- BRIDGE CHAT (Phone A to Phone B, no SMS): E2E encrypted, offline queue, text, emoji, images, files (size limits, validation), voice notes, read receipts, typing, reply, edit, delete, pin, favorite, search, rich text, themes, wallpapers, drafts, scheduled messages.
+
+## 7. AI ENGINE
+AiProvider abstraction: on-device (MediaPipe, LiteRT, ONNX, Gemini Nano only when truly available; detect capability) and optional cloud (user API key, model choice, Keystore storage, consent screen, redaction, usage limits, never hardcoded keys, nothing sent without consent). Features: spam/scam classification, smart replies, write-for-me (formal/casual/short), grammar, translation, summaries, categorization, natural-language search over messages/calls/contacts, event and reminder extraction, voice dialing and dictation, contact suggestions. Show uncertainty. AI never sends an SMS or places a call without explicit user confirmation. Persian and English first-class.
+
+## 8. UI/UX, THEMES, LOCALIZATION
+Jetpack Compose + Material 3, edge-to-edge, tablet/foldable adaptive, smooth animation. Bottom nav: Dialer, Calls, Messages, Contacts, Bridge. Home: search, favorites, frequent, recent calls/messages, important notifications, connection status, Bridge and AI shortcuts. Themes (whole-app consistent): Ocean, Sunset, Forest, Royal Purple, Rose, Mono, Neon, Desert, AMOLED Black, Modern Blue; plus light/dark/AMOLED, Material You, custom accent, fonts, icon styles, wallpapers, density and animation options. Original assets only.
+Full Persian (RTL) and English (LTR), Jalali and Gregorian, Persian/Western digits, mixed-direction text, Persian search normalization. Verify every key screen in RTL and LTR. Accessibility basics.
+
+## 9. SETTINGS (searchable)
+Connection, Sync, Calls, Messages, Notifications, Blocking, Privacy and Security (PIN/biometric app lock, hidden chats, private vault, shared-data categories visible, revoke sessions, wipe data), AI, Appearance, Language, Backup/Restore (encrypted export), Diagnostics (connection logs, sync reports, battery, storage, exportable logs without private content), About/licenses.
+
+## 10. RELIABILITY AND PERFORMANCE
+Foreground service with correct types and a visible status notification; battery-optimization and OEM autostart guidance (Xiaomi/Redmi/POCO, Samsung, Huawei); never promise uninterrupted background execution; test with Doze forced idle and screen off. Paging 3, Room indexes, FTS verified for the SDK in use (do not assume FTS5), Baseline Profiles, R8. Startup under 500 ms is a measured target on named reference devices, not a guarantee. Rate limiting, input and attachment validation, audit log without message content, permissions requested in context when a feature is enabled.
+
+## 11. PLATFORM AND POLICY
+Request ROLE_DIALER and ROLE_SMS only when needed. Do not assume notification access exposes SMS, that CALL_PHONE gives in-call control, or that Bluetooth permissions give telephony audio. Document restricted permissions (SMS/Call Log) for Play review under the cross-device sync exception, and provide a sideload build path without presenting it as a way to bypass Android security or law. Use only with your own phones and SIMs.
+
+## 12. STACK
+Kotlin, Gradle Kotlin DSL + version catalog, Compose, Material 3, Coroutines/Flow, Hilt, Room, DataStore, WorkManager, Navigation, Paging 3, Protobuf, Keystore. Clean Architecture + MVVM, repositories, explicit Host/Client separation. Modules: app, core:{common,model,security,protocol,database}, domain, data, transport:{bluetooth,wifi}, telephony, sms, notifications, audio-helper, feature:{pairing,sync,dialer,calls,messages,contacts,bridgechat,blocking,ai,settings}. Min SDK 26 (call audio 13+), latest stable target SDK, runtime capability detection.
+
+## 13. TESTING
+Unit and instrumented tests; shared protocol test vectors; a simulated Host for Client tests; mandatory two-physical-phone tests with a compatibility matrix (Android versions, BLE advertising support, dual SIM, OEM restrictions, Telecom roles, audio). Scenarios: pairing, rejection, reconnect, reboot, Bluetooth off/on, offline Host/Client, incoming/outgoing/reject/end calls, call audio both directions, SMS receive/send/scheduled, contact and call-log sync, notifications, inline reply, dismissal, Bridge Chat, file transfer, duplicate prevention, corrupted packets, replay attacks, battery and memory. Never use mock success to claim a telecom feature passed.
+
+## 14. PHASES (each must compile and pass tests)
+P1 foundation, roles, BLE discovery, QR pairing, encryption, protocol, state machine, reconnect, diagnostics (demo on 2 real phones).
+P2 contacts, call log, SMS/MMS sync with cursors and recovery.
+P3 notification mirroring and action registry.
+P4 Host telephony, remote call control, dual SIM, remote call UI, audio capability test, audio modes 1 to 4.
+P5 dialer, caller ID, call history, messaging UI, favorites, scheduled SMS, one-time codes.
+P6 Bridge Chat.
+P7 blocking, spam engine, user reports, AI call screening.
+P8 AI engine.
+P9 themes, settings, localization, accessibility, adaptive layouts.
+P10 QA, security review, performance, R8, Baseline Profiles, signed release APK, README (setup, permissions, pairing, audio setup per OEM, limits, troubleshooting), user guide, privacy policy draft, Play compliance doc, release notes.
+
+## START NOW: PHASE 1
+Inspect the dev environment, complete Step 0 research, then initialize the project and implement P1 with real source files. Compile, run tests, and report every file, exact commands and actual results. Do not start P2 until P1 compiles and its tests pass.
+
+---
+
+# SOURCE PROMPT B â€” MASTER DEVELOPMENT PROMPT â€” BRIDGEPHONE
+
+MASTER DEVELOPMENT PROMPT â€” BRIDGEPHONE
+
+Professional Android SIM Relay, Smart Dialer, Messaging Platform & AI Communication Suite
+
+ROLE
+
+You are a principal Android architect, senior Kotlin engineer, Bluetooth communications engineer, Android Telecom specialist, cybersecurity engineer, and professional mobile UI/UX designer.
+
+Your task is to architect, develop, test, and deliver a production-grade Android application named BridgePhone.
+
+This is a serious commercial software project, not a prototype or UI demonstration.
+
+Deliver complete, functional, compiling source code. Never replace required functionality with pseudocode, mock screens, fake buttons, or hardcoded demonstration data.
+
+Work phase by phase. Each phase must compile and pass its required tests before proceeding to the next phase.
+
+After completing each phase:
+
+- List every created or modified file.
+- Explain the implemented functionality.
+- Provide exact build and test commands.
+- Report actual compilation and test results.
+- Identify remaining limitations.
+- Do not claim a test passed unless it was actually executed.
+
+Do not silently remove features to simplify development.
+
+If an API or feature is unavailable, implement the best legitimate alternative and document the limitation.
+
+---
+
+1. PRODUCT VISION
+
+Build BridgePhone: a sophisticated two-device Android communication platform.
+
+The system consists of two Android phones, both running BridgePhone.
+
+Phone A â€” CLIENT
+
+Phone A is the secondary device.
+
+Characteristics:
+
+- No SIM card.
+- No independent cellular service.
+- No mobile internet connection.
+- May operate without Wi-Fi or internet.
+- Uses Bluetooth to communicate with Phone B.
+- Provides a complete communication-management interface through the Host phone.
+
+Phone B â€” HOST
+
+Phone B is the primary device.
+
+Characteristics:
+
+- Active SIM card.
+- Cellular network access.
+- Voice calling capability.
+- SMS/MMS capability.
+- Internet access.
+- Provides the real telephony and SMS services.
+
+Core objective
+
+Make Phone A function as a sophisticated remote extension of Phone B.
+
+The user should be able to use Phone A to:
+
+- Receive incoming call alerts.
+- Answer, reject, and end calls through Phone B.
+- Place outgoing calls using Phone B's SIM.
+- Send SMS through Phone B.
+- Receive incoming SMS.
+- Browse synchronized contacts.
+- View call history.
+- Browse messages.
+- Receive and interact with mirrored notifications.
+- Use an advanced dialer.
+- Use a professional messaging application.
+- Chat privately with Phone B without SMS.
+- Manage contacts, blocking rules, and favorites.
+
+Phone A does not become a separately registered cellular device. All carrier calls and SMS are executed by Phone B and use Phone B's subscriber line. Do not modify IMEI, imitate cellular registration, or bypass carrier restrictions.
+
+Core Bluetooth functionality must work without requiring an internet connection on Phone A.
+
+---
+
+2. APPLICATION STRUCTURE
+
+Build a single Android application with two selectable operating modes.
+
+HOST MODE
+
+For the phone containing the active SIM.
+
+CLIENT MODE
+
+For the phone receiving the remote services.
+
+Both devices install the same BridgePhone application.
+
+On first launch, show a beautiful role-selection screen.
+
+Allow changing roles only after confirmation and safe configuration migration.
+
+The architecture must keep Host and Client responsibilities independent.
+
+All operations involving the SIM, mobile network, carrier calls, and SMS must execute on the Host device.
+
+The Client sends authenticated commands and receives authorized responses.
+
+Host is the source of truth for native telephony data.
+
+User-created application metadata, such as favorites, tags, personal notes, and shared block lists, may synchronize bidirectionally.
+
+---
+
+3. BLUETOOTH COMMUNICATION ENGINE
+
+This is the foundation of the entire application.
+
+Build a robust, low-latency, encrypted communication engine.
+
+Transport architecture
+
+Use separate transport layers.
+
+Primary local communication:
+
+- Bluetooth Low Energy for discovery, advertising, pairing, presence, and connection management.
+- Bluetooth Classic RFCOMM for bulk application data where supported.
+- BLE GATT fallback for supported control operations.
+
+Optional enhanced transport:
+
+- Wi-Fi Direct or a user-enabled local hotspot for large transfers.
+- Optional WebRTC-based internet communication when both devices explicitly support and enable it.
+
+Do not make internet connectivity mandatory.
+
+Pairing
+
+Implement:
+
+- QR-code pairing.
+- Manual secure pairing as a fallback.
+- One-time pairing sessions.
+- Device identity verification.
+- Mutual authentication.
+- Device fingerprint display.
+- Confirmation of the other phone's identity.
+- Device removal.
+- Revocation of previously paired sessions.
+
+Do not rely on a six-digit password as the only cryptographic protection.
+
+Use a secure authenticated key-exchange protocol. Prefer QR-assisted ephemeral public-key exchange with an authentication confirmation step. If numeric pairing is used, use an appropriate password-authenticated key exchange protocol.
+
+Automatic connection
+
+Implement:
+
+- Automatic reconnection.
+- Connection state monitoring.
+- Background presence detection.
+- Retry with exponential backoff and jitter.
+- Connection timeout handling.
+- Recovery after Bluetooth is disabled and re-enabled.
+- Recovery after device reboot.
+- Recovery after application process death.
+- Recovery after temporary signal loss.
+
+Connection states:
+
+1. Searching.
+2. Device detected.
+3. Pairing.
+4. Authenticating.
+5. Connecting.
+6. Syncing.
+7. Connected.
+8. Reconnecting.
+9. Error.
+
+Provide a clear visual connection indicator.
+
+Protocol
+
+Create a versioned Protobuf messaging protocol.
+
+Required capabilities:
+
+- Message sequence numbers.
+- Unique request IDs.
+- Acknowledgments.
+- Retries.
+- Chunked transmission.
+- Compression for suitable payloads.
+- Duplicate detection.
+- Idempotent command execution.
+- Timeout handling.
+- Progress reporting.
+- Protocol version negotiation.
+- Capability negotiation.
+- Graceful handling of incompatible versions.
+
+Encryption
+
+Use:
+
+- ECDH with an established supported cryptographic implementation.
+- HKDF-SHA256 for key derivation.
+- AES-256-GCM for authenticated encryption.
+- Unique nonces.
+- Session-specific keys.
+- Anti-replay protection.
+- Secure key storage using Android Keystore.
+- Session expiration and key rotation.
+
+Never implement cryptographic algorithms manually.
+
+Never transmit plaintext SMS contents, contact records, authentication material, or private chat messages over Bluetooth.
+
+---
+
+4. CONTACTS MANAGEMENT
+
+Create a complete professional contact-management system.
+
+Synchronize authorized contacts from Host to Client.
+
+Features:
+
+- Full initial synchronization.
+- Incremental synchronization.
+- Automatic updates.
+- Contact photos.
+- Names.
+- Phone numbers.
+- Email addresses.
+- Organization.
+- Birthday.
+- Notes.
+- Contact groups.
+- Tags.
+- Favorites.
+- Frequently contacted people.
+- Duplicate detection.
+- Duplicate merging with confirmation.
+- Fast searching.
+- Persian and English name normalization.
+- Phone-number normalization.
+- vCard import and export.
+- Contact history.
+- Contact-specific notes.
+
+Use ContactsContract and appropriate runtime permissions on Host.
+
+Use Room as the local synchronized database on Client.
+
+Do not repeatedly transfer the complete contact database when only a few entries have changed.
+
+---
+
+5. CALL MANAGEMENT â€” TRUECALLER-CLASS EXPERIENCE
+
+Build an advanced calling environment comparable in functionality to professional Android dialers.
+
+This must be one of BridgePhone's strongest modules.
+
+Dialer
+
+Features:
+
+- Large professional numeric keypad.
+- T9 smart search.
+- Persian character support.
+- English character support.
+- Persian, Arabic, and Western digit normalization.
+- Number pasting.
+- Clipboard detection with user consent.
+- Fast dialing.
+- Speed dial.
+- Favorite contacts.
+- Frequent contacts.
+- Recent searches.
+- Smart number formatting.
+- International number support.
+- SIM selection.
+- Quick access to contact details.
+
+Call history
+
+Create a comprehensive call log.
+
+Categories:
+
+- All calls.
+- Incoming calls.
+- Outgoing calls.
+- Missed calls.
+- Rejected calls.
+- Blocked calls.
+- Suspected spam.
+- Unknown numbers.
+- Favorites.
+
+Group calls by contact.
+
+Display:
+
+- Caller name.
+- Caller number.
+- Photo.
+- Date.
+- Exact time.
+- Duration.
+- SIM used.
+- Call type.
+- Number of repeated calls.
+
+Allow:
+
+- Searching.
+- Filtering.
+- Selecting multiple records.
+- Adding notes.
+- Saving unknown numbers.
+- Blocking.
+- Reporting spam.
+- Deleting local records with confirmation.
+
+Display frequent contacts and favorites prominently at the top.
+
+Incoming calls
+
+When Phone B receives an incoming call, promptly notify Phone A.
+
+Display:
+
+- Full caller number.
+- Caller name.
+- Contact photo.
+- Caller-ID information, when available.
+- Call status.
+- Incoming ringtone.
+- Answer button.
+- Reject button.
+
+Phone A must be able to send authenticated answer/reject/end commands to Phone B where Android Telecom permissions and capabilities allow.
+
+Outgoing calls
+
+Allow the user to dial from Phone A.
+
+Phone A sends a call request to Phone B.
+
+Phone B validates the request and places the cellular call using its own active SIM.
+
+Support:
+
+- SIM 1.
+- SIM 2.
+- Default SIM.
+- Always ask.
+- Call-back functionality.
+- International numbers.
+
+Use idempotent command IDs to prevent duplicate calls.
+
+In-call interface
+
+Build a polished call screen.
+
+Features:
+
+- Answer.
+- Reject.
+- End call.
+- Mute.
+- Speaker.
+- Audio-route selection where supported.
+- Keypad.
+- Hold.
+- Resume.
+- Call waiting.
+- Add call.
+- Merge calls.
+- Call duration.
+- Caller details.
+
+A command is only shown as successful after Host confirms the actual Telecom state.
+
+Android Telecom integration
+
+Investigate and implement:
+
+- TelecomManager.
+- InCallService.
+- ConnectionService where appropriate.
+- PhoneAccount.
+- CallScreeningService.
+
+Understand their different responsibilities.
+
+If required for complete Host-side call control, request the default Phone/Dialer role through Android's official role-selection mechanism.
+
+CallScreeningService alone must never be represented as a complete replacement for InCallService.
+
+On Client, implement a remote call UI and optionally integrate a supported remote calling account with Telecom.
+
+If native integration is unsupported, provide a custom call interface rather than pretending the phone has a native SIM call.
+
+Emergency calls must remain accessible through the actual Host phone and its native cellular service. Clearly warn users not to rely on BridgePhone for emergency calling.
+
+---
+
+6. REAL CALL AUDIO RELAY
+
+This is a critical and technically difficult module.
+
+Treat call signaling and call audio as separate engineering problems.
+
+Develop and test the following modes.
+
+Mode 1 â€” Call Control
+
+Phone A controls Host calls.
+
+The actual audio stays on Phone B.
+
+This must be implemented as the reliable fallback.
+
+Mode 2 â€” Supported Bluetooth Audio Routing
+
+Investigate Bluetooth Hands-Free Profile and compatible hardware routes.
+
+Do not assume that an ordinary Android third-party application can freely act as an HFP client.
+
+Check actual public API availability and device support.
+
+Mode 3 â€” Advanced Audio Setup
+
+Provide an optional, explicit, user-controlled advanced setup for compatible devices.
+
+Evaluate supported approaches involving:
+
+- Shizuku.
+- Android Wireless Debugging.
+- User-authorized ADB setup.
+- Rooted devices where legitimately supported.
+- Compatible Bluetooth audio routing.
+
+Do not exploit vulnerabilities or use undocumented hidden APIs as if they were stable public APIs.
+
+Do not automatically grant elevated access.
+
+Mode 4 â€” Experimental Audio Relay
+
+Evaluate low-latency audio transport using:
+
+- WebRTC over a local Wi-Fi network.
+- Wi-Fi Direct where supported.
+- Opus encoding.
+- Audio buffering.
+- Jitter control.
+- Packet-loss management.
+
+Use a suitable real-time transport.
+
+Do not use ordinary RFCOMM bulk data transfer as the assumed solution for high-quality live audio.
+
+The difficult part is not just transporting audio packets. Android generally restricts access to cellular call uplink/downlink audio through ordinary application APIs.
+
+If authorized access to the actual call audio is unavailable, clearly show that limitation.
+
+Required behavior
+
+Provide an audio compatibility test.
+
+Display:
+
+- Supported.
+- Partially supported.
+- Experimental.
+- Unsupported.
+
+Never claim that two-way call audio works until both directions have been successfully tested on actual devices.
+
+---
+
+7. CALLER ID AND SPAM PROTECTION
+
+Build an independent caller-identification engine.
+
+Create an abstract CallerIdProvider.
+
+Possible sources:
+
+1. Local contacts.
+2. Local user-approved database.
+3. On-device spam-classification model.
+4. Aggregated user reports.
+5. Optional licensed external caller-identification provider.
+
+Features:
+
+- Name identification.
+- Contact photo.
+- Spam classification.
+- Fraud warnings.
+- Telemarketing classification.
+- Repeated caller detection.
+- User reports.
+- Confidence scores.
+- False-positive correction.
+- Local caching.
+- Offline lookup.
+
+Display telecom carrier or numbering-region information only when reliable data is available.
+
+Never describe a number's prefix-derived region as the caller's current physical location.
+
+Do not copy proprietary Truecaller code or private databases.
+
+The experience should be competitive without violating third-party intellectual property.
+
+---
+
+8. ADVANCED SMS AND MMS APPLICATION
+
+Build a fully featured messaging interface inspired by professional applications such as Samsung Messages and Truecaller.
+
+Conversation list
+
+Display:
+
+- Contact photo.
+- Contact name.
+- Message preview.
+- Time.
+- Unread count.
+- Pinned status.
+- Favorite status.
+- Delivery state where available.
+
+Categories:
+
+- Personal.
+- Business.
+- Transactions.
+- Promotions.
+- OTP.
+- Unknown.
+- Spam.
+
+Allow customization of categories and filters.
+
+Message features
+
+- SMS.
+- MMS.
+- Group messages.
+- Multi-select.
+- Copy.
+- Forward.
+- Delete.
+- Archive.
+- Favorite.
+- Pin.
+- Search.
+- Drafts.
+- Quick replies.
+- Templates.
+- Conversation notes.
+- Contact-specific settings.
+- Backup and restore.
+
+Synchronize authorized Host message history to Client.
+
+Handle MMS attachments using chunked encrypted transfer.
+
+Rich text
+
+For the BridgePhone messaging interface, provide:
+
+- Bold.
+- Italic.
+- Strikethrough.
+- Font choices.
+- Text colors.
+- Text size.
+- Emoji.
+- Stickers.
+- Unicode text styles.
+- Message templates.
+- Decorative message formatting.
+
+Important: ordinary carrier SMS is plain text. Arbitrary font, color, and formatting must not be falsely represented as native SMS functionality. Rich formatting belongs to Bridge Chat; SMS can use compatible Unicode text and MMS attachments.
+
+Scheduled SMS
+
+Build a complete scheduled-message manager.
+
+Features:
+
+- Date selection.
+- Time selection.
+- Persian Jalali calendar.
+- Repeat options.
+- Queue management.
+- Edit scheduled message.
+- Cancel scheduled message.
+- Retry on failure.
+- Delivery result.
+
+The schedule must be persisted and executed on Host, even if Client disconnects after the Host has accepted the scheduled message.
+
+Use WorkManager for deferrable tasks and AlarmManager only for genuinely time-sensitive tasks when the required exact-alarm access is available.
+
+Provide an undo-send grace period before submitting the message to the carrier. Once the SMS has been submitted, do not promise that it can be recalled.
+
+Use the selected SIM correctly.
+
+---
+
+9. PRIVATE BRIDGE CHAT
+
+Create a separate, secure messaging environment for Phone A and Phone B.
+
+This must operate independently of carrier SMS.
+
+Transport:
+
+- Bluetooth.
+- Optional local Wi-Fi.
+- Encrypted offline queue.
+
+Features:
+
+- Private text messages.
+- Emoji.
+- Images.
+- Files.
+- Voice notes.
+- Read receipts.
+- Delivery status.
+- Typing indicator.
+- Reply to message.
+- Edit message.
+- Delete message.
+- Pin message.
+- Favorite message.
+- Search.
+- Message history.
+- Rich text.
+- Themes.
+- Chat wallpapers.
+- Scheduled messages.
+- Drafts.
+
+Messages created while disconnected must be stored securely and transferred when the devices reconnect.
+
+Use end-to-end encryption.
+
+Do not treat Bridge Chat as an SMS conversation.
+
+Include attachment-size limits and file validation.
+
+---
+
+10. NOTIFICATION MIRRORING
+
+Implement NotificationListenerService on Host after the user explicitly enables notification access.
+
+Features:
+
+- Real-time notification mirroring.
+- App-specific filters.
+- Notification title.
+- Notification content where available.
+- Sender information.
+- Timestamp.
+- Application icon.
+- Grouped notifications.
+- Persistent notification state.
+- Local display on Client.
+- Notification history.
+
+Interactive notifications
+
+Where the source notification supports the required operation, implement:
+
+- Open notification.
+- Reply.
+- Inline reply.
+- Mark as read.
+- Dismiss.
+- Synchronize dismissal.
+
+Do not attempt to serialize or transfer Android PendingIntent objects between devices.
+
+Instead, maintain an authorized Host-side action registry.
+
+The Client sends a signed action request referring to an existing action ID.
+
+Host validates that action and executes the original notification action locally.
+
+For inline replies, use supported RemoteInput actions where available.
+
+For dismissal, Host uses its own NotificationListenerService to cancel the original notification.
+
+Explain unsupported actions on a per-notification basis.
+
+Respect hidden notification content, work-profile restrictions, and application-level privacy settings.
+
+---
+
+11. ADVANCED BLOCKING SYSTEM
+
+Build a sophisticated blocking and privacy engine.
+
+Features:
+
+- Block individual numbers.
+- Block prefixes.
+- Block unknown callers.
+- Block hidden caller IDs where supported.
+- Block non-contacts.
+- Spam-category blocking.
+- Telemarketing rules.
+- SMS keyword filters.
+- User-defined rules.
+- Whitelists.
+- Blacklists.
+- Time-based rules.
+- Silent rejection where supported.
+- Busy/reject handling where supported.
+
+Synchronize user-created block lists between Host and Client.
+
+Blocking of actual carrier calls and SMS must be executed on Host using legitimate Android APIs and permissions.
+
+Provide a clear history of blocked events.
+
+Include false-positive correction and rule testing before activation.
+
+---
+
+12. CONTACT AND CALL FAVORITES
+
+Build a dedicated favorites page.
+
+Features:
+
+- Favorite contacts.
+- Frequently contacted people.
+- Favorite conversations.
+- Favorite messages.
+- Speed-dial entries.
+- Important call records.
+- Custom ordering.
+- Quick actions.
+
+Keep important people and conversations visible at the top of the home screen and relevant sections.
+
+---
+
+13. AI ENGINE â€” MODULAR MULTI-PROVIDER ARCHITECTURE
+
+Create one of the most important modules in BridgePhone.
+
+Do not hardcode the app to a single artificial intelligence model.
+
+Implement an abstract AiProvider interface.
+
+On-device AI
+
+Evaluate:
+
+- MediaPipe.
+- LiteRT / TensorFlow Lite.
+- ONNX Runtime.
+- Compatible Android on-device language models.
+- Gemini Nano only on supported hardware and software.
+
+The application must detect actual model availability rather than assume that every Android phone supports every model.
+
+Optional cloud AI
+
+Support a pluggable provider architecture for user-configured leading language models.
+
+Features:
+
+- User-provided API keys.
+- Configurable model.
+- Secure credential storage.
+- Explicit cloud-consent screen.
+- Data redaction.
+- Privacy controls.
+- Usage limits.
+
+Never hardcode API keys.
+
+Never send SMS content, contact information, or call history to a cloud AI provider without explicit consent.
+
+AI features
+
+1. Spam detection.
+2. Scam-message classification.
+3. Smart replies.
+4. Write-for-me.
+5. Formal text generation.
+6. Informal text generation.
+7. Grammar correction.
+8. Translation.
+9. Message summarization.
+10. Conversation summarization.
+11. Contact search.
+12. Natural-language message search.
+13. Call-history search.
+14. Important-event extraction.
+15. Reminder suggestions.
+16. Persian and English language support.
+17. Voice dialing.
+18. Voice dictation.
+19. Automatic message categorization.
+20. Smart contact suggestions.
+
+The AI must show uncertainty when classification is not reliable.
+
+Never let AI send a carrier SMS or execute a call without explicit user confirmation.
+
+---
+
+14. PROFESSIONAL UI/UX DESIGN
+
+Develop a premium Android user experience.
+
+Use:
+
+- Jetpack Compose.
+- Material 3.
+- Modern navigation.
+- Smooth animations.
+- Edge-to-edge layout.
+- Responsive components.
+- Tablet support.
+- Foldable-device support.
+
+Main navigation
+
+Use five main sections:
+
+1. Dialer.
+2. Calls.
+3. Messages.
+4. Contacts.
+5. Bridge.
+
+Provide fast access to the connection screen and settings.
+
+Home screen
+
+Display:
+
+- Search.
+- Favorites.
+- Frequent contacts.
+- Recent calls.
+- Recent messages.
+- Important notifications.
+- Device connection status.
+- Bridge Chat shortcut.
+- AI assistant shortcut.
+
+Theme engine
+
+Include at least ten polished built-in themes:
+
+1. Ocean.
+2. Sunset.
+3. Forest.
+4. Royal Purple.
+5. Rose.
+6. Mono.
+7. Neon.
+8. Desert.
+9. AMOLED Black.
+10. Modern Blue.
+
+Also include:
+
+- Light mode.
+- Dark mode.
+- AMOLED mode.
+- Material You.
+- Custom accent color.
+- Font selection.
+- Icon styles.
+- Chat wallpapers.
+- Custom background.
+- Rounded-card options.
+- Density preferences.
+- Animation preferences.
+
+Themes must affect the whole application consistently.
+
+Do not copy another application's proprietary assets.
+
+---
+
+15. PERSIAN AND ENGLISH LOCALIZATION
+
+Full Persian localization is mandatory.
+
+Requirements:
+
+- Correct RTL layout.
+- Persian typography.
+- Persian number support.
+- Arabic digit normalization.
+- English language.
+- Persian language.
+- Jalali calendar.
+- Gregorian calendar.
+- Configurable date format.
+- Configurable time format.
+- Persian and Western numerals.
+- Persian message search.
+- Correct punctuation direction.
+- Mixed Persian-English text handling.
+
+Verify every important screen in RTL and LTR.
+
+---
+
+16. ADVANCED SETTINGS CENTER
+
+Build a professional, searchable settings environment.
+
+Categories:
+
+Connection
+
+- Bluetooth.
+- Pairing.
+- Devices.
+- Automatic reconnection.
+- Transport preference.
+- Connection diagnostics.
+
+Synchronization
+
+- Contacts.
+- Call history.
+- SMS.
+- MMS.
+- Notifications.
+- Sync frequency.
+- Manual sync.
+- Transfer history.
+
+Calls
+
+- Dialer.
+- Call controls.
+- Default SIM.
+- Caller ID.
+- Spam protection.
+- Audio compatibility.
+- Call reminders.
+- Optional call recording.
+
+Messages
+
+- SMS.
+- MMS.
+- Scheduled messages.
+- Favorites.
+- Templates.
+- Filters.
+- AI categories.
+
+Notifications
+
+- Per-app permissions.
+- Content visibility.
+- Reply behavior.
+- Dismissal synchronization.
+- Privacy filters.
+
+Blocking
+
+- Rules.
+- Whitelist.
+- Blacklist.
+- Spam categories.
+- Time schedules.
+
+Privacy and security
+
+- PIN.
+- Biometric authentication.
+- App lock.
+- Hidden conversations.
+- Private vault.
+- Encryption status.
+- Device authorization.
+- Revoke sessions.
+- Data deletion.
+
+AI
+
+- Local models.
+- Cloud providers.
+- API configuration.
+- Privacy.
+- AI feature selection.
+
+Appearance
+
+- Themes.
+- Colors.
+- Fonts.
+- Icons.
+- Wallpapers.
+- Animations.
+
+Language
+
+- Persian.
+- English.
+- Jalali/Gregorian.
+- Number format.
+
+Backup and restore
+
+- Encrypted export.
+- Data restoration.
+- Device migration.
+
+Diagnostics
+
+- Connection logs.
+- Sync reports.
+- Error reports.
+- Battery diagnostics.
+- Storage use.
+- Exportable technical logs.
+
+About
+
+- Application version.
+- Build number.
+- Licenses.
+- Privacy policy.
+- Support information.
+
+---
+
+17. PERFORMANCE AND BACKGROUND RELIABILITY
+
+Performance and stability are critical.
+
+Requirements:
+
+- Fast cold start.
+- Smooth scrolling.
+- Low-memory operation.
+- Low battery consumption.
+- Efficient Bluetooth connections.
+- Efficient incremental synchronization.
+- Lazy loading.
+- Paging 3.
+- Room optimization.
+- Baseline Profiles.
+- R8 release optimization.
+- Proper resource cleanup.
+
+Treat startup under 500 ms as an optimization target to measure on specified reference devices, not an unconditional guarantee.
+
+Background execution
+
+Use appropriate Android foreground services for persistent Host communication and connected-device activity.
+
+Request the correct foreground-service types and permissions for the target Android version.
+
+Provide:
+
+- Clear persistent status notification.
+- Battery optimization guidance.
+- OEM autostart guidance.
+- Xiaomi/Redmi/POCO instructions.
+- Samsung instructions.
+- Huawei instructions.
+
+Never silently hide background operation.
+
+Never promise uninterrupted background execution on every manufacturer or Android version.
+
+---
+
+18. SECURITY AND PRIVACY
+
+Security must be designed from the beginning.
+
+Mandatory requirements:
+
+- End-to-end encryption.
+- Mutual device authentication.
+- Secure key exchange.
+- Session key rotation.
+- No plaintext sensitive data on the wire.
+- No API keys in source code.
+- No sensitive information in logs.
+- Secure local database storage.
+- Secure export and backup.
+- User-controlled data retention.
+- Device revocation.
+- Session revocation.
+- Protection against replay attacks.
+- Input validation.
+- Attachment validation.
+- Safe command execution.
+- Rate limiting.
+- Audit logging without private message content.
+
+The user must be able to see which data categories are shared.
+
+Ask permissions when the associated feature is enabled, not all at once during installation.
+
+---
+
+19. ANDROID PERMISSION AND PLATFORM COMPLIANCE
+
+Implement contextual permission flows.
+
+Investigate and use the correct Android APIs for:
+
+- Bluetooth scanning.
+- Bluetooth advertising.
+- Bluetooth connection.
+- Contacts.
+- Notifications.
+- Notification access.
+- Phone state.
+- Call management.
+- SMS.
+- MMS.
+- Microphone.
+- Camera.
+- Storage and media.
+- Exact alarms.
+- Foreground services.
+
+Important distinctions:
+
+- Request ROLE_DIALER when full Phone-app functionality requires it.
+- Request ROLE_SMS when full SMS-handler functionality requires it.
+- Do not assume that CallScreeningService replaces a default dialer.
+- Do not assume notification access gives full access to SMS history.
+- Do not assume that CALL_PHONE grants full in-call control.
+- Do not assume a generic Bluetooth permission provides telephony audio access.
+
+Implement Play Store policy compliance.
+
+Document restricted permissions and provide a compliant alternative where a required role or exemption is unavailable.
+
+The app may be distributed as a separately signed APK, but sideloading must not be represented as a way to bypass Android security, carrier requirements, or legal obligations.
+
+Optional features such as call recording must be disabled by default and used only where legally permitted and technically supported, with clear disclosure and consent.
+
+---
+
+20. TECHNICAL STACK
+
+Use modern, maintainable Android technologies.
+
+Core stack:
+
+- Kotlin.
+- Gradle Kotlin DSL.
+- Version Catalog.
+- Jetpack Compose.
+- Material 3.
+- Coroutines.
+- Flow.
+- Hilt.
+- Room.
+- DataStore.
+- WorkManager.
+- Navigation Compose.
+- Paging 3.
+- Protocol Buffers.
+- Android Keystore.
+- Android Telecom.
+- Bluetooth APIs.
+- Unit tests.
+- Instrumented tests.
+
+Architecture:
+
+- Clean Architecture.
+- MVVM.
+- Repository pattern.
+- Dependency injection.
+- Modular features.
+- Explicit Host/Client separation.
+
+Recommended modules:
+
+- app.
+- core:common.
+- core:model.
+- core:security.
+- core:protocol.
+- core:database.
+- domain.
+- data.
+- transport:bluetooth.
+- transport:wifi.
+- telephony.
+- sms.
+- notifications.
+- feature:pairing.
+- feature:sync.
+- feature:dialer.
+- feature:calls.
+- feature:messages.
+- feature:contacts.
+- feature:bridgechat.
+- feature:blocking.
+- feature:ai.
+- feature:settings.
+
+Room must provide reliable indexed local search. Evaluate actual SQLite FTS5 support on supported Android versions before choosing the implementation. Use a verified FTS implementation rather than assuming Room's standard FTS annotations provide FTS5.
+
+Minimum SDK target: API 26.
+
+Use the latest stable Android SDK and compatible build tools available at project initialization.
+
+Keep the application compatible with the actual device capabilities, using runtime capability detection.
+
+---
+
+21. DATA SYNCHRONIZATION RULES
+
+Create a reliable source-of-truth and conflict-resolution system.
+
+Host is authoritative for:
+
+- Native contacts.
+- Carrier call history.
+- Native SMS/MMS.
+- Active SIM information.
+- Actual call states.
+- Carrier message execution.
+
+Bidirectional synchronization is allowed for:
+
+- Favorites.
+- Tags.
+- Notes.
+- Application preferences.
+- User-created blocking rules.
+- Bridge Chat records.
+
+Implement:
+
+- Initial full sync.
+- Incremental sync.
+- Change tracking.
+- Unique record IDs.
+- Conflict resolution.
+- Deletion tombstones.
+- Duplicate prevention.
+- Transactional persistence.
+- Interrupted-transfer recovery.
+
+A successful acknowledgment must only be returned after the Host has committed an operation to its persistent state or received an explicit carrier/system result.
+
+---
+
+22. TESTING STRATEGY
+
+Testing on two physical Android phones is mandatory.
+
+Create a compatibility matrix covering:
+
+- Android versions.
+- Bluetooth hardware.
+- BLE peripheral advertising.
+- Dual-SIM devices.
+- OEM background restrictions.
+- Telephony role availability.
+- Audio support.
+
+Test scenarios:
+
+1. Initial pairing.
+2. Pairing rejection.
+3. Reconnection.
+4. Device reboot.
+5. Bluetooth disabled.
+6. Bluetooth re-enabled.
+7. Host offline.
+8. Client offline.
+9. Incoming call.
+10. Outgoing call.
+11. Call rejection.
+12. Call termination.
+13. Call audio.
+14. SMS reception.
+15. SMS transmission.
+16. Scheduled SMS.
+17. Contacts synchronization.
+18. Call history.
+19. Notification forwarding.
+20. Inline reply.
+21. Notification dismissal.
+22. Bridge Chat.
+23. File transfer.
+24. Duplicate prevention.
+25. Corrupted packet handling.
+26. Security verification.
+27. Battery consumption.
+28. Memory usage.
+
+Never use mock success responses to claim a real telecom feature has passed.
+
+Provide unit tests, integration tests, and physical-device test results.
+
+---
+
+23. DEVELOPMENT PHASES
+
+Work in the following order.
+
+Every phase must compile successfully before beginning the next phase.
+
+P1 â€” FOUNDATION, PAIRING AND SECURE TRANSPORT
+
+Implement:
+
+- Project structure.
+- Host/Client modes.
+- Bluetooth capability detection.
+- BLE discovery and advertising.
+- QR pairing.
+- Secure authentication.
+- Encryption.
+- Versioned Protobuf protocol.
+- Connection state machine.
+- Reconnection.
+- Basic diagnostics.
+
+Deliver a working pairing demonstration on two real phones.
+
+P2 â€” CONTACTS, CALL LOG AND SMS SYNCHRONIZATION
+
+Implement:
+
+- Contact synchronization.
+- Incremental updates.
+- Call log synchronization.
+- SMS/MMS history transfer.
+- Local database.
+- Conflict handling.
+- Transfer recovery.
+
+P3 â€” NOTIFICATION MIRRORING
+
+Implement:
+
+- Notification access setup.
+- App filtering.
+- Live notifications.
+- Interactive action registry.
+- Remote reply where supported.
+- Dismissal synchronization.
+- Local notification display.
+
+P4 â€” REMOTE TELEPHONY AND AUDIO
+
+Implement:
+
+- Host telephony integration.
+- Incoming call notifications.
+- Remote answer/reject/end.
+- Outgoing calls.
+- Dual-SIM selection.
+- Remote in-call UI.
+- Audio capability detection.
+- Advanced audio setup.
+- Reliable fallback audio behavior.
+
+P5 â€” PROFESSIONAL DIALER AND MESSAGING UI
+
+Implement:
+
+- T9 dialer.
+- Caller ID.
+- Call history.
+- Contact favorites.
+- SMS/MMS interface.
+- Advanced search.
+- Conversation management.
+- Message favorites.
+- Templates.
+- Scheduled SMS.
+
+P6 â€” BRIDGE CHAT
+
+Implement:
+
+- Encrypted private chat.
+- Attachments.
+- Voice notes.
+- Delivery status.
+- Read receipts.
+- Offline queue.
+- Rich text.
+- Message scheduling.
+- Chat customization.
+
+P7 â€” BLOCKING AND SPAM ENGINE
+
+Implement:
+
+- Advanced blocking.
+- Caller ID providers.
+- Spam detection.
+- User reporting.
+- Whitelists.
+- Blacklists.
+- Synced rules.
+
+P8 â€” AI ENGINE
+
+Implement:
+
+- AiProvider interface.
+- On-device AI.
+- Optional cloud AI.
+- Smart replies.
+- Summarization.
+- Spam classification.
+- Search.
+- Translation.
+- Writing assistant.
+
+P9 â€” THEMES, SETTINGS AND LOCALIZATION
+
+Implement:
+
+- All built-in themes.
+- Complete settings center.
+- Persian localization.
+- English localization.
+- Jalali calendar.
+- RTL/LTR validation.
+- Accessibility.
+- Adaptive layouts.
+
+P10 â€” FINAL QA AND RELEASE
+
+Implement:
+
+- Complete unit tests.
+- Integration tests.
+- Physical device tests.
+- Performance optimization.
+- Security checks.
+- R8.
+- Baseline Profiles.
+- Release signing.
+- APK generation.
+- README.
+- Installation documentation.
+- Release notes.
+
+---
+
+24. REQUIRED DOCUMENTATION
+
+Create a complete README containing:
+
+1. Project overview.
+2. Architecture.
+3. Host setup.
+4. Client setup.
+5. Pairing procedure.
+6. Bluetooth configuration.
+7. Permissions.
+8. Telephony setup.
+9. SMS configuration.
+10. Notification access.
+11. Audio setup.
+12. Device compatibility.
+13. Background execution.
+14. Battery optimization.
+15. Security design.
+16. Privacy policy requirements.
+17. Known Android limitations.
+18. Build instructions.
+19. Test instructions.
+20. APK installation instructions.
+21. Troubleshooting.
+
+Also create a Play Store compliance document explaining default Phone/SMS roles and restricted permissions.
+
+---
+
+25. DELIVERY REQUIREMENTS
+
+At the completion of each phase, provide:
+
+- Complete source code.
+- File creation/modification list.
+- Gradle build instructions.
+- Test commands.
+- Real test results.
+- Remaining issues.
+- Known device limitations.
+
+At the end of the entire project, deliver:
+
+- Complete Android Studio project.
+- All Kotlin source files.
+- Gradle configuration.
+- Database schemas.
+- Protocol definitions.
+- Security implementation.
+- Unit tests.
+- Instrumented tests.
+- README.
+- User guide.
+- Privacy documentation.
+- Signed release APK.
+- Release build report.
+
+Never deliver empty modules or nonfunctional placeholder features as completed work.
+
+---
+
+FINAL DEVELOPMENT INSTRUCTIONS
+
+Build BridgePhone as a serious, extensible, commercial-quality Android communication application.
+
+The most important priorities are:
+
+1. Reliable two-device communication.
+2. Accurate and secure synchronization.
+3. Working Host SIM call and SMS relay.
+4. Actual two-way call audio wherever technically supported.
+5. A professional dialer and messaging environment.
+6. A complete notification mirroring system.
+7. Private Bridge Chat.
+8. Powerful blocking and caller identification.
+9. A modular, capable AI engine.
+10. Outstanding user experience.
+11. High stability and low battery consumption.
+12. Complete documentation and reproducible builds.
+
+Do not sacrifice reliability to claim support for every possible Android device.
+
+Do not hide unsupported features.
+
+Do not fabricate test results.
+
+Do not leave buttons nonfunctional.
+
+Do not continue to another phase while the current phase fails to compile.
+
+For every feature, distinguish between:
+
+- Fully implemented.
+- Implemented with device limitations.
+- Experimental.
+- Unsupported.
+
+START NOW â€” PHASE 1
+
+Begin implementing P1 immediately.
+
+First inspect the available development environment and initialize the complete project foundation.
+
+Then implement the real Bluetooth pairing, device authentication, encrypted communication protocol, and connection state machine.
+
+Generate actual source files, not architectural suggestions alone.
+
+Compile the project and execute the available tests.
+
+Report every file created, exact commands used, and actual results.
+
+Do not begin P2 until P1 compiles successfully and its tests pass.
+
+---
+
+# UNIFIED MERGER ADDENDUM â€” APPLY IN ADDITION TO BOTH SOURCE PROMPTS
+
+The two source prompts above are both binding requirements. The following addendum coordinates their implementation where the wording differs, overlaps, or appears technically inconsistent. It must not be used to delete, silently weaken, or ignore any requirement from either source prompt.
+
+## A. NON-REMOVAL AND REQUIREMENT TRACEABILITY
+
+1. Preserve every requirement from Source Prompt A and Source Prompt B. Treat all their feature lists, platform requirements, tests, phases, and deliverables as part of one combined scope.
+2. Create a requirements traceability matrix. Every individual requirement must map to: source prompt and section, implementation module, dependency/API, permission/role, minimum supported API/device conditions, test case, phase, and status.
+3. A requirement may be marked Fully implemented, Device-limited, Experimental, or Unsupported only with a written technical reason and evidence. Marking a feature unsupported does not delete it from scope; keep it visible in the UI/roadmap and document the best legitimate alternative.
+4. Never state that the entire project or a feature is complete merely because its UI exists. Completion requires real implementation, tests, and the required device evidence.
+5. Keep an explicit unresolved-requirements list. No requirement may disappear from reports, project documentation, or the compatibility matrix.
+
+## B. TRANSPORT RECONCILIATION â€” SUPPORT ALL REQUESTED PATHS
+
+The transport requirements in both prompts are cumulative. Build a negotiated transport manager rather than hard-coding one transport for every payload.
+
+1. BLE remains the discovery, presence, pairing, capability-negotiation, and always-available control foundation.
+2. When both Android devices and their Bluetooth stacks support it, prefer BLE L2CAP Connection-oriented Channels (CoC) for suitable bidirectional stream traffic and larger transfers. Detect support at runtime; do not assume every device/API exposes it.
+3. Support Bluetooth Classic RFCOMM as an optional negotiated bulk-data path where both devices support and permit it. Do not make RFCOMM a mandatory dependency and do not route real-time audio over RFCOMM merely because it is available.
+4. Keep BLE GATT as the interoperable fallback for control and small/paged synchronization. Use bounded frames, negotiated MTU, explicit framing, backpressure, and priority scheduling. Urgent call state/ringing and call-control messages must not be blocked behind large contact, message, or file transfers.
+5. Support the separately requested GATT RX/TX and audio-characteristic approach where it is compatible with the selected protocol and devices. Do not confuse the existence of an audio characteristic with actual access to cellular call audio.
+6. Support optional Wi-Fi Direct, a user-enabled local hotspot, and local UDP or other appropriate local transport for large transfers and real-time audio packets when available. Keep Bluetooth connected for discovery, control, recovery, and fallback.
+7. Support optional WebRTC-based communication when explicitly enabled and configured. WebRTC is a transport/media framework; it does not itself grant access to cellular call uplink/downlink audio. Only connect it to audio that the OS/device legitimately exposes to the app/helper.
+8. Run a local reachability/round-trip and throughput probe before selecting an enhanced route. Verify that both devices selected the same route and fall back automatically after failure. Internet access must never be required for core Host/Client functionality.
+9. Maintain a transport capability matrix for every device pair. Persist the last successful path, but retest capabilities after OS updates, Bluetooth resets, or device changes.
+10. Implement traffic priorities, bounded queues, congestion/backpressure, resume support, and transfer isolation so that a large sync cannot starve call control or audio.
+
+## C. PROTOCOL AND CRYPTOGRAPHY RECONCILIATION
+
+1. Use one canonical, versioned wire protocol for both Android roles. Prefer Protobuf as requested; a fully documented JSON representation is acceptable only if justified and tested. Do not create incompatible parallel message formats for the same operation.
+2. Include all capability names and message types requested across both prompts, including (at minimum) control, dial, audio none/listen/two_way, texts, contacts, send_sms, incremental_sync, sim_routes, resume_call, call_ownership, call_controls, sms_delete, call_decline_sms, notification actions, contact mutation, scheduled SMS, Bridge Chat, file transfer, status queries, transport negotiation, and diagnostics.
+3. Use QR-based one-time enrollment with a short-lived high-entropy secret and one authorized pairing per enrollment window. Use ephemeral P-256 ECDH, authenticated mutual proof, HKDF-SHA256 with distinct direction/context labels, and AES-256-GCM authenticated encryption with unique nonces/counters and replay protection, as specified in Source A. Keep long-term identity and derived secrets in Android Keystore where supported.
+4. The manual/numeric pairing fallback requested by Source B must use a vetted authenticated key-exchange/PAKE protocol where a short human-entered code is involved. A six-digit value must never be treated as sufficient entropy or as the sole security mechanism. Do not invent a PAKE or cryptographic protocol.
+5. Rotate session keys and credentials according to the documented lifecycle. A copied/expired QR enrollment secret must not authorize a new session after enrollment. Support up to the saved-device limit in Source A, device fingerprints, explicit confirmation, unlink, revoke, and per-device permissions.
+6. Use only vetted cryptographic libraries and established algorithms. Never hand-roll cryptographic primitives. Publish protocol specifications and shared cross-role test vectors. Add negative tests for replay, counter mismatch, bad authentication tags, malformed frames, downgrade attempts, expired pairing, revoked devices, and version/capability mismatch.
+7. Resolve transport-specific packet behavior explicitly: byte-stream transports require framing and partial-read handling; packet transports require packet-boundary and loss/duplicate handling. Do not apply a strict stream counter policy to an unreliable packet transport without a documented recovery rule. Any exception for duplicate/drop behavior must preserve authentication, replay resistance, and ordering semantics.
+8. Never log secrets, keys, SMS content, contact contents, private chat contents, notification private text, or call audio.
+
+## D. SYNCHRONIZATION AND DATA-INTEGRITY RECONCILIATION
+
+1. Host remains the source of truth for native contacts, carrier call history, SMS/MMS, active SIM state, actual carrier-call state, and carrier message submission. Client-originated requests must be authenticated, authorized, validated, and acknowledged only after the appropriate persistent/system/carrier result.
+2. Use initial full sync followed by incremental sync. For SMS, implement stable cursor paging ordered by timestamp and row ID, persist the page and cursor transactionally, and resume safely after interruption. Use contacts version/change tokens where available and tombstones for deletions.
+3. Never re-transfer unchanged records unnecessarily. Include per-record stable IDs, revision/version tokens, page IDs, transfer IDs, checksums/integrity validation, progress, ACKs, retry policy, cancellation, and resumability.
+4. For SMS sending, use a client-generated UUID/idempotency key. If the connection drops before a definitive result, query the Host by UUID; never resend blindly. Distinguish queued, accepted by Android, submitted to carrier, sent, delivered (only where carrier/system reports it), failed, and unknown. For multipart messages, report success only when all required parts have their actual results.
+5. Scheduled SMS must be durably stored on Host after acceptance and survive Client disconnection and process death to the extent Android scheduling/background policies allow. Do not claim exact execution timing when Android does not guarantee it.
+6. For deletion, validate Host record IDs and authorization; enforce the maximum batch size in Source A. Do not delete Host-native records merely because a Client local cache entry was removed.
+7. Conflict resolution for contact creation/edit must use opaque revisions and explicit outcomes: saved, duplicate, denied, invalid, stale, read_only, busy, failed. Host owner approval controls whether Client may mutate Host contacts.
+8. Keep application metadata synchronization separate from native telephony data synchronization. Favorites, tags, notes, preferences, Bridge Chat, and user-defined block rules may be bidirectional; define ownership and conflict resolution for each.
+9. All transfer acknowledgments must reflect the actual stage reached. Never equate network receipt with durable persistence or carrier delivery.
+
+## E. TELECOM / CALL-CONTROL RECONCILIATION
+
+1. Implement actual Host cellular-call control using the Android Telecom APIs and roles available on the target Android version and device. Investigate the current official documentation at project initialization and again when changing target SDK/API.
+2. The Host-side default Phone/Dialer role and `InCallService` are the primary documented path for managing carrier calls through a full dialer implementation. `CallScreeningService` is for screening and is not a substitute for `InCallService`.
+3. Use `TelecomManager` only for operations and account/role/intent functions that are valid for the actual API and permission state. Do not rely on deprecated call-control methods where Android documentation directs companion devices to `InCallService`/`Call` controls. Verify each operation on physical devices.
+4. Use `ConnectionService` and a `PhoneAccount` where appropriate for a self-managed/remote calling account or VoIP integration on Client. Do not represent this as a second native cellular subscription or pretend Client has a SIM. A custom remote call UI is the correct fallback.
+5. Client commands must be tied to a live Host call ID and current call state. Implement ownership/claim logic, duplicate prevention, stale-command rejection, read-only state for non-owner devices, and state resynchronization after a disconnect.
+6. Implement answer, reject, disconnect/end, hold, unhold, swap, DTMF, mute, speaker, route selection, add-call, merge, and call-waiting controls only where the applicable Telecom API, carrier, role, and device support them. Show per-capability support and the actual result rather than displaying fake enabled controls.
+7. For emergency calling, always direct the user to the Host's native phone/dialer and carrier functionality. BridgePhone must not present itself as an emergency-call replacement.
+8. Dual-SIM selection must be verified on Host. An unavailable/inactive SIM must return an explicit error; never silently route through another SIM.
+
+## F. REAL CALL AUDIO â€” FOUR MODES, STRICT EVIDENCE
+
+1. Keep the always-available fallback: call control on Client while call audio remains on Host.
+2. Investigate standard Bluetooth routing only through documented APIs and actual supported profiles/hardware. Do not assume an ordinary third-party Android app can act as an HFP client.
+3. Investigate the advanced helper approaches in both source prompts (Shizuku, Wireless Debugging, USB ADB, and root where legitimately supported) only as explicit, user-authorized, optional configurations. Before implementation, verify that the exact Android version/OEM provides a legitimate and repeatable method to access the relevant PSTN call audio. Do not use exploits, hidden APIs represented as stable, silent privilege escalation, or automatic rooting.
+4. Treat WebRTC, Wi-Fi Direct, UDP, Opus, GATT audio characteristics, and other media transports as transport/codec options only. They cannot create access to cellular uplink/downlink audio if the operating system or authorized helper does not expose it.
+5. Preserve both prompt requirements: evaluate Opus 48 kHz mono with 20 ms frames, per-packet authenticated encryption/sequence space, stale-packet dropping, jitter buffering, loss concealment, return-to-Host fallback on pause/disconnect/route error/call end, and the additional WebRTC local Wi-Fi / Wi-Fi Direct evaluation.
+6. Include a no-SIM simulated echo test, a guided real call with a third phone, an anonymous diagnostic report with no phone numbers/contacts/messages, and a compatibility test that verifies transmit and receive directions separately.
+7. A two-way mode may be marked Supported only after the microphone/uplink and downlink both work on the specific real Host/Client/device/OS combination with stable call routing and acceptable audio quality. Otherwise mark Partial, Experimental, or Unsupported and keep Mode 1 available.
+8. Audio mode must fail safely: if access, routing, helper authorization, transport, or quality fails, restore audio to Host and report why. Never strand an active call without a usable audio route.
+
+## G. REMOTE DEVICE CONTROLS AND RESTRICTED SYSTEM SETTINGS
+
+1. Preserve the requested Host status reporting: battery, per-SIM signal, mobile-data/Wi-Fi/hotspot state, Bluetooth tethering where observable, VPN-sharing status where supported, ringer mode, Find-my-phone ring, USSD, and optional remote switches.
+2. For every remote switch, distinguish observation from control. Confirm the resulting state from the Host after the operation. Require separate, explicit owner enablement and show an audit record.
+3. Treat mobile data, hotspot, Bluetooth tethering, airplane mode, VPN sharing, and other protected global settings as device/API/OEM restricted. A normal app must not claim it can directly write protected Global settings when Android forbids it. If direct control is unavailable, provide the legitimate system settings screen, a user-confirmed action, or an authorized, explicitly configured helper only where permitted. Otherwise mark the switch Unsupported for that device and preserve status visibility where possible.
+4. Do not bypass Android security, device-owner policy, carrier restrictions, or enterprise/work-profile controls. Do not silently change network or privacy settings.
+
+## H. NOTIFICATION MIRRORING AND ACTION SECURITY
+
+1. Keep NotificationListenerService on Host and request its special access explicitly and contextually.
+2. Never serialize PendingIntent or RemoteInput objects. Use the Host-side action registry with unpredictable, short-lived action IDs, device binding, authorization, expiry, one-time or replay-safe use, and validation against the still-active source notification.
+3. Only expose actions genuinely supported by the source notification. Do not fabricate an inline reply or mark-as-read operation. Execute the actual original Host-side action and report the resulting status.
+4. Honor hidden notification content, lock-screen privacy, work-profile boundaries, per-app filters, and user data-sharing settings. Support dismissal synchronization and explain unsupported operations per notification.
+
+## I. CALLER ID, USER REPORTS, SPAM, AND AI PRIVACY
+
+1. Keep the CallerIdProvider abstraction and all requested local, on-device, aggregated-report, and optional licensed-provider sources.
+2. The core local lookup and blocking experience must work offline from user-approved data. If global/aggregated reports require a backend, make that service optional and clearly separate it from the no-server/offline Bluetooth core. Do not claim real-time global aggregation without a server or an explicitly designed peer-sharing method.
+3. Obtain user consent before submitting a report. Minimize and anonymize data; never upload the user's contacts, private messages, full call logs, or identifying information as a side effect of reporting spam. Provide correction/appeal for false positives.
+4. Do not copy Truecaller proprietary datasets, branding, code, or protected assets. Use original UI and only properly licensed data/models/providers.
+5. AI provider selection must detect real on-device model availability. Cloud processing requires feature-specific consent, redaction, clear disclosure, rate/usage limits, revocable user-provided credentials, and no transmission by default. AI suggestions never place a call or send carrier SMS without an explicit confirmation step.
+
+## J. CONTACTS, MESSAGING, AND BRIDGE CHAT
+
+1. Combine all contact requirements from both sources: contact photos, name, numbers, emails, organization, birthday, notes, groups, tags, favorites, frequency, history, duplicate detection/merge with confirmation, search, Persian/English normalization, vCard import/export, and authorized Client-side creation/edit with revision checking.
+2. Combine all call-history and dialer requirements, including T9 Persian/English, digit normalization, grouping, repeated-call counts, SIM used, notes, filters, search, multi-select, favorites, speed dial, post-call details, reminders, callback scheduling, and the optional call-reason feature.
+3. The call-reason feature must not assume the remote person is paired by Bluetooth. It can be shared only through a supported BridgePhone peer channel, an agreed messaging/Internet transport, or a clearly labeled local-only note. Do not claim the cellular network sends this metadata to an arbitrary recipient.
+4. Keep the SMS/MMS feature set from both prompts, including tabs/folders, OTP detection, templates, quick replies, notes, backup/restore, attachments, scheduled messages, Jalali date/time, undo-send grace period, and correct multipart status.
+5. Preserve the plain-text limitation of carrier SMS. Rich formatting, stickers, themes, typing, read receipts, edit/delete, and other rich chat behavior belong to Bridge Chat unless a real carrier-supported mechanism exists. Clearly label Unicode and MMS behavior.
+6. Bridge Chat must support all listed features from both sources, encrypted offline queue, Bluetooth/local Wi-Fi, files and images with size/type validation, voice notes, search, message states, scheduling, themes, wallpapers, and secure persistence. Define deletion semantics and what happens when a device has not yet received an edit/delete event.
+
+## K. LOCALIZATION â€” PERSIAN AND ENGLISH ARE BOTH MANDATORY
+
+1. Persian and English are required application languages, not optional future work. Both must be available at first release for all main screens and settings.
+2. Persian: full RTL layout, appropriate Persian typography, Persian and Arabic digit normalization, Jalali calendar, Persian search normalization, punctuation and mixed-direction text handling.
+3. English: full LTR layout, Gregorian calendar support, standard Western number formatting, correct accessibility labels, and natural English interface strings.
+4. Support mixed Persian/English names, phone numbers, message content, URLs, email addresses, and punctuation without visual reordering errors.
+5. Test every key workflow in both locales: onboarding, Host/Client setup, pairing, permissions, sync, contact editing, dialer, incoming/outgoing calls, SMS/MMS, scheduled messages, notifications/actions, Bridge Chat, blocking, AI, settings, errors, diagnostics, and accessibility.
+6. Do not leave untranslated developer strings, permission explanations, error states, or important notification text. Allow the user to choose the app language independently of the system language where technically supported.
+
+## L. UI, ACCESSIBILITY, SETTINGS, PERFORMANCE, AND RELEASE
+
+1. Preserve all themes, layouts, five navigation sections, Home screen components, adaptive tablet/foldable behavior, density and animation settings, accessibility basics, and original-asset requirements from both source prompts.
+2. Preserve all searchable Settings Center categories from Source B and all security/privacy/diagnostics features from Source A. Show the user exactly which data categories are synced and which devices are paired.
+3. Use visible, correctly typed foreground-service notifications and accurate Android 13+ notification permission handling where applicable. Do not promise unlimited background execution. Test Doze, screen-off, process death, reboot, and OEM restrictions.
+4. Follow API-level requirements at the time of implementation. Validate Bluetooth permissions/advertising/scan behavior, foreground-service types, telephony roles, notification access, SMS/Call Log permissions, exact alarms, microphone/camera/storage permissions, and Play policy before requesting them.
+5. Preserve API 26 minimum only if the chosen dependencies, build tools, and required features can genuinely support it. If a specific feature has a higher minimum, gate that feature and document it; do not falsely raise or lower the app-wide minimum without an evidence-based compatibility decision.
+6. Measure performance targets on named reference devices. Keep battery, memory, startup, transfer throughput, reconnection latency, and audio latency reports reproducible.
+7. Preserve both source prompts' testing lists and deliverables. Add protocol fuzzing/negative tests, permission-denial tests, stale notification action tests, sync crash/recovery tests, SMS uncertain-result tests, and transport failover tests.
+8. The final deliverables must include the complete Android Studio project, Kotlin sources, Gradle configuration, schemas, protocol specification and test vectors, security design, tests, README, user guide, privacy documentation, Play compliance document, release notes, signed APK where signing material is legitimately provided, and a release build report.
+
+## M. OPEN-SOURCE REUSE AND INTERNET RESEARCH
+
+1. Before implementation, inspect the current repositories and documents named in Source Prompt A. Verify current repository state, license text, project structure, branches/releases, build instructions, protocol, security design, test vectors, known limitations, and whether the code is still maintained.
+2. Inspect both Android sides of Tether where available, not only the iOS client. In particular inspect its Android Client documentation and actual transport/Telecom/audio implementation. Inspect EZcall's Android Sender/Receiver implementation, protocol and security documents.
+3. Reuse or adapt only compatible, license-compliant code. Keep copyright and MIT notices, preserve attribution, and produce a THIRD_PARTY file listing project name, URL, license, version/commit, files/components reused, and modifications. Audit all transitive dependencies and licenses. Never copy proprietary Truecaller code/data/assets.
+4. Research official Android Developer documentation first for platform API behavior. Then research relevant AOSP issue trackers, OEM documentation, maintained libraries, reproducible engineering reports, and source repositories where needed. Compare Android API level, publication/update date, actual device/OS tested, and whether a statement is official, experimental, or anecdotal.
+5. Search broadly enough to resolve each real technical blocker; do not claim to have searched the entire Internet. Maintain a concise research log containing the question, sources, dates, conclusion, confidence, and implementation consequence.
+6. If the requested behavior is impossible or restricted on a particular Android version/device, do not fabricate a workaround. Implement a compliant alternative and label the feature status. Revisit the research when a new SDK or OEM update changes the available APIs.
+
+## N. EXECUTION ORDER AND PHASE GATES
+
+1. Preserve both 10-phase plans in Sources A and B. Use one unified project phase schedule P1â€“P10, and merge the union of their deliverables into each phase. Do not omit a feature merely because it appears only in one source.
+2. Start with Phase 1 as both source prompts require. Before writing substantial code, inspect the environment, SDK/JDK/Gradle versions, connected devices/emulators, Bluetooth support, and repository structure.
+3. Phase 1 must include the foundation, Host/Client roles, capability detection, BLE discovery/advertising, QR pairing, authenticated key exchange, encrypted framing, versioned protocol, state machine, reconnect, diagnostics, shared test vectors, and a two-real-phone demonstration where physical devices are available.
+4. If physical devices are not available in the development environment, report that limitation exactly. Run all possible unit/integration tests using a simulator or test harness, but do not claim the mandatory two-physical-phone demonstration passed. Keep P1 open until real-device acceptance testing is completed.
+5. No next phase may begin until the current phase compiles and all required tests for that phase pass. A build pass alone is not a test pass. Do not fake unavailable system/Telecom/audio tests.
+6. At every phase gate, report files changed, feature behavior, exact commands, actual stdout/result summaries, failed/skipped tests and reasons, platform/device matrix, known limitations, traceability matrix updates, and explicit go/no-go status.
+7. Keep a working build at every phase. Do not create empty modules or nonfunctional placeholders and describe them as completed. UI scaffolding may exist only when clearly labeled incomplete and must not count as feature completion.
+
+## O. FINAL NON-NEGOTIABLE ACCEPTANCE RULE
+
+The final product must preserve the complete requested feature scope of both original prompts while remaining technically honest. The objective is not to claim universal Android support; it is to implement every feature that can legitimately work, deliver the strongest supported alternative for restricted features, clearly identify device/API limitations, and provide reproducible proof. Never delete a feature requirement, fabricate a test, bypass Android/carrier rules, or sacrifice reliability to make a checklist look complete.
+
+---
+
+# REFERENCE MATERIAL CHECKED FOR THIS MERGER
+
+These sources were checked while preparing the coordination addendum. The developer must re-check current documentation at implementation time because Android APIs, repository contents, and Play policies can change.
+
+- EZcall GitHub repository: https://github.com/ehsatn/EZcall
+- EZcall Bluetooth protocol v1: https://github.com/ehsatn/EZcall/blob/main/docs/protocol-v1.md
+- EZcall security design: https://github.com/ehsatn/EZcall/blob/main/docs/security.md
+- Tether GitHub repository: https://github.com/amirwmr/tether
+- Tether protocol: https://github.com/amirwmr/tether/blob/main/protocol/PROTOCOL.md
+- Tether architecture: https://amirwmr.github.io/tether/ARCHITECTURE.html
+- Tether Android client documentation: https://github.com/amirwmr/tether/blob/main/docs/ANDROID-CLIENT.md
+- Android InCallService documentation: https://developer.android.com/reference/android/telecom/InCallService
+- Android ConnectionService documentation: https://developer.android.com/reference/android/telecom/ConnectionService
+- Android TelecomManager documentation: https://developer.android.com/reference/android/telecom/TelecomManager
+- Android foreground-service types: https://developer.android.com/develop/background-work/services/fgs/service-types
+- Android Settings.Global documentation: https://developer.android.com/reference/android/provider/Settings.Global
+
+END OF MASTER MERGED DEVELOPMENT PROMPT
+# FINAL INTEGRATED ADDENDUM â€” USER REQUIREMENTS, CONNECTION-FIRST ENGINEERING, BACKUP, AI TROUBLESHOOTING, AND PREMIUM THEMES
+
+This addendum is an inseparable part of the two original source prompts and the unified merger addendum above. It adds requirements; it does not replace, shorten, downgrade, or delete any earlier feature, option, transport, phase, test, or deliverable. In any overlap, implement the union of requirements. The highest implementation priority is a genuinely working, fast, repeatable connection between the two physical phones. A previous build failed to connect the phones; therefore, do not proceed as though pairing is a solved feature. Prove it first.
+
+## P. ABSOLUTE PRIORITY: MAKE THE FIRST CONNECTION WORK â€” P1 BLOCKER
+
+P1 is not complete until Phone A and Phone B have successfully discovered, paired, authenticated, established an encrypted session, exchanged bidirectional test messages, and reconnected after a controlled interruption on real physical devices. A green UI animation, emulator-only test, Bluetooth OS pairing, or successful scan is not proof of an application-level connection.
+
+### P1.1 Diagnose before coding or guessing
+1. Inspect the existing project, source code, Gradle configuration, manifest, runtime permission flow, Bluetooth implementation, logs, and previous build/test failures before changing code. Identify the exact cause of the previous connection failure wherever evidence permits. Do not rewrite working modules blindly.
+2. Create a connection-failure taxonomy and diagnostic report covering: unsupported hardware/API; Bluetooth disabled; permission denied or revoked; scan not started; advertising not started; device not discoverable; wrong service UUID; GATT server/client lifecycle errors; stale GATT objects; connection status errors; MTU/packet framing mismatch; authentication/key mismatch; protocol-version mismatch; timeout; background execution killed; OEM battery restrictions; process death; and transport fallback failure.
+3. Record device model, Android/API version, app build/version, Bluetooth adapter state, advertised/scanned service UUID, transport selected, permission state, connection state transitions, timestamps, elapsed durations, GATT status codes, negotiated MTU, protocol version, authentication result, and sanitized error codes. Never log phone numbers, SMS, contacts, keys, QR secrets, tokens, or message bodies.
+4. Provide an in-app â€œConnection Diagnosticsâ€ screen and a one-tap export of sanitized logs. Diagnostics must identify which phone is Host and which is Client, and clearly state which side failed and at which stage.
+5. Do not invent a cause. If the old failure cannot be reproduced, state that clearly and build the diagnostic instrumentation needed to capture it on the next attempt.
+
+### P1.2 Deterministic discovery and pairing
+1. Define and implement one canonical service UUID, characteristic UUID set, protocol identifier, and protocol-version negotiation shared by both app roles. Generate these from one source of truth; never duplicate hand-maintained UUID constants in separate modules.
+2. Make Host advertising and Client scanning start in a coordinated, observable sequence. Support the required role-specific BLE peripheral/central behavior, and detect at runtime whether each phone can advertise, scan, connect, and host a GATT server. Do not assume every Android phone supports every BLE role equally.
+3. Use a clear pairing flow: user selects Host on one phone and Client on the other; both screens show their role and readiness; Host starts a time-limited pairing session; Client scans and displays the verified BridgePhone Host; the user confirms the same short authentication fingerprint/QR on both devices; then perform authenticated ephemeral key exchange and encrypted handshake.
+4. Preserve QR pairing and secure manual fallback. QR data must be short-lived, one-time, protected against replay, and must not expose long-term private keys. Do not use a six-digit PIN as the sole cryptographic secret.
+5. Do not depend on Bluetooth MAC address as a stable identity. Android may randomize addresses. Use cryptographic device identity established at pairing, with a user-visible device label and fingerprint confirmation.
+6. Handle simultaneous scanning/advertising, duplicate discoveries, repeated callbacks, stale GATT connections, reconnect races, and app process restarts deterministically. Ensure only one active connection/session state machine owns a given peer session.
+7. Add a visible â€œRetry connectionâ€ action and an automatic recovery path. Never require the user to reinstall the app or clear all Bluetooth settings as the normal recovery method.
+
+### P1.3 Connection establishment and speed
+1. Optimize for the shortest reliable time-to-connected, not a fragile benchmark. Measure and report separately: scan start, first discovery, connection established, GATT services discovered, MTU negotiated, secure handshake completed, first authenticated ping/pong, first sync-ready state, and full initial sync duration.
+2. Use bounded, stage-specific timeouts and retry policies. Avoid indefinite waits. Use exponential backoff with jitter for repeated failures, but use a short, bounded retry for transient first-connection errors. Prevent rapid retry loops that drain battery or lock the Bluetooth stack.
+3. Negotiate MTU and transport capabilities before sending application payloads. Use correct GATT write/indication semantics, chunk sizes, framing, acknowledgments, backpressure, and packet reassembly. Never assume a requested MTU was granted; use the negotiated value.
+4. Prioritize connection handshake, heartbeat, call-state, ringing, answer/reject/end, and other urgent control messages above contact/message/file synchronization. Large transfers must never block call control.
+5. After BLE control is authenticated, probe optional L2CAP CoC, RFCOMM, Wi-Fi Direct, local hotspot, or local Wi-Fi paths only when supported and authorized. Select an enhanced transport only after a real bidirectional probe and route agreement. If it fails, return automatically to the known-good BLE control path without losing the authenticated session or duplicating commands.
+6. Keep Bluetooth as the core offline-capable connection. Never require cloud login, internet, Google services, or an external server for basic Host/Client discovery, pairing, authentication, control, and core synchronization.
+7. Use a lightweight heartbeat and connection lease with carefully chosen intervals, foreground/background awareness, and battery impact measurement. Detect half-open connections and stale sessions. Re-authenticate safely after process death or session expiry.
+8. Publish measured results from actual devices, including median and p95 connection times across repeated trials. Do not promise â€œinstantâ€ or fixed millisecond connection times without measured evidence. Define a target only after baseline measurements on named phones.
+
+### P1.4 Required physical-device connection test matrix
+Run and record, at minimum:
+- First-time Host/Client pairing with both phones freshly installed.
+- First-time pairing after Bluetooth was already enabled.
+- Pairing when Bluetooth is initially disabled and then enabled.
+- Permission denied once, then granted, then retry.
+- Pairing rejected by user; verify no session is created.
+- Wrong QR/fingerprint; verify authentication fails safely.
+- Same two phones reconnect after app close/reopen.
+- Reconnect after Bluetooth off/on on either phone.
+- Reconnect after screen off and Doze/background restrictions.
+- Reconnect after either phone reboots.
+- Reconnect after either app process is killed.
+- Temporary out-of-range/disconnection and return to range.
+- Simultaneous scan/advertise and duplicate discovery events.
+- Interrupted handshake, malformed packet, wrong protocol version, and authentication failure.
+- Large sync/file transfer while sending urgent control messages.
+- At least 20 consecutive connect/disconnect cycles without requiring reinstall, manual database deletion, or clearing system Bluetooth pairings.
+
+For every test, report exact device model, Android version, build, steps, expected result, actual result, elapsed time, logs, and pass/fail. If two physical devices are unavailable, run automated/unit/integration tests but mark the real-device gate NOT PASSED and P1 OPEN. Never substitute emulator success for the required physical-device proof.
+
+## Q. SMART FIRST-RUN SETUP AND PERMISSION ASSISTANT
+
+1. On first launch, identify Host/Client role and device capabilities, then show a professional setup wizard that explains the permissions needed for the selected role and enabled features.
+2. Automatically initiate the appropriate Android runtime permission request flow at the moment it is needed, with a clear explanation immediately before the system dialog. â€œAutomatically requestâ€ means guide and request through official Android APIs; it does NOT mean silently grant permissions, bypass consent, or change protected settings.
+3. Build a live permission/capability checklist for Bluetooth scan/connect/advertise and Nearby Devices; legacy Bluetooth/location permissions where required by the OS version; Contacts; Phone/Call Log; SMS/MMS; notification permission; Notification Listener special access; default Dialer/SMS role where genuinely required; microphone; camera for QR; media/file access where applicable; foreground-service requirements; exact-alarm access where justified; and battery-optimization/OEM background guidance.
+4. Use API-aware permission declarations and runtime branching. Do not request obsolete, unrelated, or unnecessary permissions. On Android 12+, handle Nearby Devices permissions correctly. On older Android versions, request location only when required for the relevant Bluetooth scan API and explain why. Handle Android 13+ notification permission and current foreground-service type/permission rules.
+5. For special access and roles that require a Settings or role-selection screen, open the official system screen and wait for the user to return; then re-check the actual permission/role state. Never display â€œGrantedâ€ based only on the user tapping a button.
+6. Request permissions contextually and in sensible groups; do not overwhelm the user with unrelated dialogs at once. Allow â€œNot nowâ€ and limited mode, clearly identifying which feature remains unavailable.
+7. Provide a searchable Permission Center with Granted / Not granted / Denied / Restricted / Needs system settings / Not required states, a plain-language reason, feature impact, and a safe route to re-enable. Re-check on resume because permissions can be revoked at any time.
+8. Permission denial must not crash the app or create a false connection-success state. Bluetooth pairing should explain precisely which permission is blocking scanning, advertising, or connection.
+9. Do not request SMS, Call Log, Contacts, microphone, notification access, or default roles merely to make onboarding look complete. Request only what the chosen feature actually needs, with an accurate privacy disclosure.
+
+## R. BUILT-IN AI TROUBLESHOOTING AND SELF-REPAIR ENGINE
+
+1. Build a dedicated â€œBridgePhone AI Technicianâ€ module, separate from ordinary chat AI, that helps diagnose application failures across pairing, Bluetooth, permissions, background execution, sync, database, telephony, notifications, backups, and UI.
+2. Use a pluggable provider architecture. Select the strongest actually available model/provider according to capability, latency, privacy, cost, availability, and user settings. Support on-device and optional user-authorized cloud providers. Do not hardcode a provider, API key, or claim that an unavailable model is active.
+3. The diagnostic engine must work without cloud access for basic local diagnostics. It should analyze structured diagnostic events, sanitized logs, device/API capability reports, recent state transitions, and reproducible test results. Do not send personal content, contacts, SMS, call history, identifiers, secrets, or raw logs to cloud AI by default.
+4. Required troubleshooting loop: detect failure â†’ classify subsystem â†’ gather minimum necessary diagnostics â†’ identify likely root causes with confidence â†’ explain in plain language â†’ propose ranked fixes â†’ obtain confirmation for any user-impacting action â†’ execute only safe authorized actions â†’ rerun the relevant test â†’ verify the result â†’ record outcome and unresolved issue.
+5. The AI may automatically perform safe local actions such as refreshing a scan, restarting the app-owned Bluetooth client/server session, clearing stale in-memory connection objects, retrying a failed idempotent handshake, rebuilding a non-sensitive cache, or running diagnostics, provided these actions cannot erase user data or change protected system settings.
+6. Require explicit confirmation before actions that may disconnect an active call/session, delete or overwrite data, restore a backup, change system settings, revoke devices, alter privacy/permission settings, send an SMS, place/end a call, upload data, incur cloud charges, or expose personal information.
+7. AI must never silently grant permissions, bypass Android restrictions, root a device, run arbitrary shell commands, alter security controls, install unknown APKs, or transmit private data. Any advanced helper/ADB/Shizuku operation must be separately explained, user-authorized, auditable, and limited to documented legitimate capabilities.
+8. Provide a â€œRun full health checkâ€ feature and subsystem checks: Bluetooth adapter, permissions, scan/advertising capability, GATT services, secure handshake, protocol compatibility, ping/pong, reconnect, sync cursor, database integrity, storage availability, notification access, Telecom roles, audio capability, backup integrity, and battery/background restrictions.
+9. Give each diagnosis an evidence-based confidence level and distinguish confirmed cause from hypothesis. Never fabricate a fix or claim a problem is solved until the follow-up test passes.
+10. Provide manual troubleshooting without AI, a copyable sanitized diagnostic report, and an option to share a report only after preview and explicit consent.
+
+## S. PROFESSIONAL BACKUP, EXPORT, RESTORE, AND USER-SELECTED FOLDERS
+
+Build a complete, reliable backup/restore center. This is a first-class product feature, not a simple database dump.
+
+### S.1 Independent backup categories
+Allow the user to back up each category independently and also create a complete BridgePhone backup:
+- Contacts and contact metadata (within Android permissions and export rules).
+- Call history and call metadata.
+- SMS messages and conversation metadata.
+- MMS messages and attachments where accessible.
+- Favorites, speed dial, tags, notes, folders, and user-created categories.
+- Blocking rules, whitelist/blacklist, and spam corrections.
+- Bridge Chat messages and attachments, with end-to-end encryption/key-handling safeguards.
+- Application settings, themes, language, and preferences.
+- Scheduled messages and drafts, with clear status and restore behavior.
+- Device pairing metadata only in a secure, non-secret form; never export raw private keys or live session secrets by default.
+
+### S.2 Destination selection and file handling
+1. Use Android Storage Access Framework (SAF), including ACTION_OPEN_DOCUMENT_TREE or the appropriate document picker, so the user chooses the destination folder. Do not assume unrestricted filesystem paths or request broad storage access unnecessarily.
+2. Support local device storage and user-selected document providers/SD card locations where the provider supports them. Explain when a provider is read-only or does not support reliable rename/write operations.
+3. Show the chosen folder name/location as provided by the system, available write capability, backup size estimate, free-space limitations where observable, and a clear change-folder action.
+4. Allow separate destination selection per backup category or a shared default destination. Persist only the granted URI permission as allowed by Android, and handle revoked/moved/unavailable folders gracefully.
+5. Use human-readable, timestamped, collision-safe file names. Do not overwrite an existing backup without explicit confirmation. Provide progress, pause/cancel where safe, completion summary, and actionable errors.
+
+### S.3 Interoperable file formats
+Create a separate export file for each selected category, plus a versioned BridgePhone full-backup archive. Provide practical formats:
+- Contacts: standard vCard (.vcf) and CSV; include fields only when available and explain CSV limitations for multiple numbers/photos/custom fields.
+- Call history: CSV and JSON, with an optional readable HTML report. Clearly identify timestamps/time zone, call type, duration, SIM label where available, and export limitations.
+- SMS: XML/JSON and readable HTML or CSV where a stable documented schema is defined. Include sender/recipient, timestamp, body, thread grouping, status where available, and attachment references. Do not claim every external SMS app can import every format; explain that interoperability depends on the target app's import support and Android's default SMS role.
+- MMS: manifest plus attachment files and metadata, packaged in a documented archive when needed.
+- Bridge Chat: documented JSON export and encrypted BridgePhone archive; never expose private chat in an unencrypted export without a clear warning and explicit confirmation.
+- Full backup: versioned ZIP or equivalent archive containing a manifest, category files, checksums, schema version, app version, export timestamp, locale/time zone, and attachment index.
+
+### S.4 Integrity, privacy, and restoration
+1. Validate every generated backup using file size, schema checks, per-file cryptographic hashes, and archive integrity before reporting success.
+2. Offer optional strong encryption for backup files using a modern authenticated encryption scheme and a user-controlled passphrase or secure key-management flow. Use a memory-hard password KDF with documented parameters and safe defaults. Never store the passphrase in plaintext or embed a universal password.
+3. Clearly distinguish encrypted backup from plain interoperable exports. Warn before creating an unencrypted file containing messages, contacts, or chat content.
+4. Restore must support preview, category selection, duplicate detection, merge/skip/replace choices where safe, schema migration, transaction boundaries, rollback on failure, and a final restore report.
+5. Never overwrite Host native contacts/messages/call records without clear user confirmation and required Android role/permission. Respect Android's default SMS application restrictions and Contacts provider rules. If the app cannot write a native category, offer a legitimate import/share route and label it accurately.
+6. Prevent duplicate restoration using stable source identifiers where available and deterministic content fingerprints where safe. Explain that IDs may change across devices and that perfect deduplication is not always possible.
+7. Test backup and restore after process death, low storage, corrupted archive, wrong password, revoked folder permission, partial write, duplicate records, and migration between app versions/devices.
+8. Backup and restore must not include raw Android account credentials, API keys, cryptographic private keys, session tokens, or secrets. Provide a secure device re-pairing flow after migration.
+9. Show last successful backup date, selected categories, destination, archive size, encryption status, verification result, and any categories skipped due to platform restrictions.
+
+## T. PREMIUM THEME AND PERSONALIZATION ENGINE â€” EXPAND BEYOND THE BASE LIST
+
+Preserve all ten original themes and add a broader professional theme library. Deliver at least 15 complete, distinct, polished built-in themes, not just renamed accent colors. The original ten are mandatory: Ocean, Sunset, Forest, Royal Purple, Rose, Mono, Neon, Desert, AMOLED Black, Modern Blue. Add at least five more original themes, for example Graphite, Arctic, Emerald, Copper, and Lavender, or equivalent original designs.
+
+1. Each theme must define a complete design token system: primary/secondary/tertiary colors, background/surface/surface-variant, cards, borders, dividers, text hierarchy, icons, buttons, input fields, selected/unselected navigation, badges, dialogs, status indicators, and semantic success/warning/error colors.
+2. Support light, dark, true AMOLED black, automatic system mode, Material You/dynamic color where available, and custom accent color. Maintain readable contrast and accessibility in every theme.
+3. Provide live theme preview before applying, reset-to-default, favorite themes, and independent appearance preferences for chat wallpaper where suitable. Theme changes must update the entire application consistently, including dialer, call screen, messages, contacts, Bridge Chat, settings, onboarding, diagnostics, and permission explanations.
+4. Provide font choices, Persian-optimized typography, font scaling, icon styles, rounded-card/corner options, density preferences, animation intensity/reduced-motion option, chat wallpapers, and optional custom background images selected through SAF.
+5. Persist theme settings locally and, if the user chooses, synchronize non-sensitive appearance preferences between Host and Client. Do not allow a theme sync to overwrite a device's accessibility preferences without consent.
+6. Ensure correct RTL/LTR layouts, text contrast, status/navigation bar appearance, edge-to-edge insets, and readable dialogs in both Persian and English for every theme.
+7. Do not copy proprietary assets, icons, wallpapers, or design systems from competing applications. Create original assets and document licenses.
+
+## U. COMPETITIVE PRODUCT QUALITY AND FINAL ACCEPTANCE
+
+1. The goal is a polished commercial-quality product competitive with leading dialer, caller-ID, SMS, notification mirroring, and device-companion applications. Do not claim superiority without measured evidence; implement the complete feature set and benchmark honestly.
+2. Add a release-readiness dashboard showing feature status, test coverage, device compatibility, known restrictions, crash/error rates from consented diagnostics, and unresolved requirements.
+3. Every screen and control must have a real working behavior or be visibly labeled unavailable/experimental. No fake buttons, dead-end settings, dummy caller data, fake caller-ID results, fake AI responses presented as real, or fabricated sync progress.
+4. Include automated regression tests for connection, permissions, protocol, synchronization, backups, restore, localization, theme rendering, and failure recovery. Keep a stable test harness and shared protocol test vectors for both roles.
+5. Add a repeatable performance test plan for initial connection latency, reconnection latency, ping round-trip, sync throughput, battery consumption, memory, app startup, and UI responsiveness. Publish device-specific results, not unsupported universal claims.
+6. Before implementing later phases, complete and demonstrate the P1 connection gate. The project must keep all later requirements in the traceability matrix, but do not proceed to P2 while P1 is failing.
+7. At the end of each phase, the AI developer must perform a critical self-review: inspect its own code for compile errors, race conditions, permission mistakes, security flaws, incomplete UI actions, duplicate logic, data loss risks, and untested assumptions; fix issues; rerun tests; then report actual results. This self-review does not replace physical-device testing.
+
+## V. FIRST ACTION â€” DO NOT SKIP THIS ORDER
+
+1. Read the entire original Source A, entire original Source B, the complete Unified Merger Addendum Aâ€“O, and this Final Integrated Addendum Pâ€“V before coding. Confirm that all requirements are represented in a traceability matrix.
+2. Inspect the actual AI Studio project/workspace and available Android build environment. State exactly whether Android SDK, JDK, Gradle, emulator, and two physical Android devices are available. Do not pretend AI Studio alone can physically test Bluetooth between two phones if it cannot.
+3. Audit the previous failed connection implementation and identify the concrete defect(s) from source/log evidence. If the old project is not present, say so and create a diagnostic-first P1 implementation rather than inventing the cause.
+4. Implement only the P1 foundation and connection path first: Host/Client roles, runtime capability/permission checks, BLE advertising/scanning, secure pairing, authenticated encrypted handshake, ping/pong, connection state machine, retry/reconnect, diagnostics, and physical-device test instructions.
+5. Build and run all available tests. Do not claim physical connection success unless the two actual phones completed the full test. If the developer environment cannot access two physical phones, deliver a testable build and an explicit real-device test protocol; mark P1 as awaiting physical acceptance.
+6. Only after P1 passes its build, automated tests, and required two-physical-phone acceptance may implementation continue to P2. Preserve the complete P2â€“P10 scope and every feature in both source prompts and all addenda.
+
+END OF FINAL INTEGRATED ADDENDUM. THIS ADDENDUM IS PART OF THE MASTER PROMPT; NOTHING ABOVE IT IS TO BE REMOVED.

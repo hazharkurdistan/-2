@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BridgePhone</string>
+    <string name="notif_channel_bridge_title">BridgePhone Connection</string>
+    <string name="notif_channel_bridge_desc">Persistent status for encrypted Bluetooth Host/Client link</string>
+    <string name="notif_bridge_running">BridgePhone active</string>
+    <string name="notif_bridge_host_advertising">Host ready for pairing and connections</string>
+</resources>
